@@ -15,8 +15,12 @@ import transformers.models.nemotron_h_omni.modeling_nemotron_h_omni as omni_mode
 import transformers.models.radio.modeling_radio as radio_modeling
 from torch import nn
 
+from halo.env import env_flag
+from halo.kernels.mamba_ssd import mamba_ssd_chunk_scan, supports_mamba_ssd_shape, warm_mamba_ssd_kernels
 from halo.models.attention.tensor_memo import TensorMemo
 from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.introspection.config_access import text_config
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.row_documents import row_documents
 from halo.models.upstream.conversion_overrides import NEMOTRON_H_COMPOSITE_CLASS
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
@@ -164,6 +168,11 @@ def _scan_documents(layout: _RowLayout, hidden_states, dt, A, B, C, **scan_argum
     return torch.cat(outputs).reshape(hidden_states.shape)
 
 
+def uses_mamba_ssd_kernel() -> bool:
+    """Read per call, so an A/B or test toggles without reinstalling."""
+    return env_flag("HALO_MAMBA_SSD_KERNEL", True)
+
+
 @functools.wraps(nemotron_modeling.mamba2_chunk_scan)
 def _document_chunk_scan(
     hidden_states,
@@ -182,6 +191,32 @@ def _document_chunk_scan(
     **_kwargs,
 ):
     """Autocast off, as it would run the state contractions of this fp32 body in bf16."""
+    if uses_mamba_ssd_kernel() and supports_mamba_ssd_shape(hidden_states, B, chunk_size):
+        if (
+            (initial_states is not None or return_final_states)
+            and seq_idx is not None
+            and seq_idx.shape[1] > 1
+            and bool((seq_idx[:, 1:] != seq_idx[:, :-1]).any())
+        ):
+            raise ValueError(
+                "A row holding several documents has no one state to carry through a cache; seq_idx marks "
+                "training rows, which take none."
+            )
+        return mamba_ssd_chunk_scan(
+            hidden_states,
+            dt,
+            A,
+            B,
+            C,
+            chunk_size,
+            D,
+            dt_bias,
+            initial_states=initial_states,
+            dt_softplus=dt_softplus,
+            dt_limit=dt_limit,
+            return_final_states=return_final_states,
+            seq_idx=seq_idx,
+        )
     scan_arguments = {
         "chunk_size": chunk_size,
         "D": D,
@@ -293,6 +328,37 @@ def set_composite_head_accessors(module: ModuleType) -> None:
 set_composite_head_accessors(omni_modeling)
 
 
+def warm_nemotron_mamba_kernels(model: nn.Module) -> None:
+    """Compile Mamba-2 SSD forward and backward kernels once per CUDA mixer layout at load."""
+    if not uses_mamba_ssd_kernel() or not torch.cuda.is_available():
+        return
+    text_cfg = text_config(getattr(model, "config", None))
+    seen: set[tuple[int, int, int, int, int, torch.device, torch.dtype]] = set()
+    for module in model.modules():
+        if not isinstance(module, nemotron_modeling.NemotronHMamba2Mixer):
+            continue
+        in_proj = getattr(module, "in_proj", None)
+        param = getattr(in_proj, "weight", None)
+        if param is None and in_proj is not None:
+            param = next(in_proj.parameters(), None)
+        if param is None:
+            param = next(module.parameters(), None)
+        if param is None or param.device.type != "cuda":
+            continue
+        n_heads = getattr(module, "num_heads", getattr(text_cfg, "mamba_num_heads", None))
+        head_dim = getattr(module, "head_dim", getattr(text_cfg, "mamba_head_dim", None))
+        n_groups = getattr(module, "n_groups", getattr(text_cfg, "n_groups", None))
+        state_size = getattr(module, "ssm_state_size", getattr(text_cfg, "ssm_state_size", None))
+        chunk_size = getattr(module, "chunk_size", getattr(text_cfg, "chunk_size", None))
+        if None in (n_heads, head_dim, n_groups, state_size, chunk_size):
+            continue
+        seen.add(
+            (int(n_heads), int(head_dim), int(n_groups), int(state_size), int(chunk_size), param.device, param.dtype)
+        )
+    for n_heads, head_dim, n_groups, state_size, chunk_size, device, dtype in sorted(seen, key=str):
+        warm_mamba_ssd_kernels(n_heads, head_dim, n_groups, state_size, chunk_size, device, dtype)
+
+
 def apply_nemotron_h_patches() -> None:
     if nemotron_modeling.mamba2_chunk_scan is _document_chunk_scan:
         return
@@ -329,6 +395,7 @@ def apply_nemotron_h_patches() -> None:
     _patch_mamba_mixer()
     _patch_radio_layer_scale()
     _patch_peft_mamba_target_check(peft_mamba_check)
+    register_kernel_warmup(warm_nemotron_mamba_kernels)
     if is_global_main_process():
         logger.info(
             "Patched Nemotron-H's Mamba scan per group and document, its time-step limit, Radio's lambda1, and PEFT's "
