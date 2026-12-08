@@ -8,7 +8,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_BLOCK_SIZE = 1024
+_BLOCK_SIZE = 2048
+_NUM_WARPS = 8
 _KERNEL_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 
 
@@ -41,7 +42,7 @@ class _ReLUSquared(torch.autograd.Function):
         n_elements = x_contig.numel()
         if n_elements > 0:
             _relu_squared_fwd_kernel[(triton.cdiv(n_elements, _BLOCK_SIZE),)](
-                x_contig, out, n_elements, BLOCK=_BLOCK_SIZE, num_warps=4
+                x_contig, out, n_elements, BLOCK=_BLOCK_SIZE, num_warps=_NUM_WARPS
             )
         ctx.save_for_backward(x_contig)
         return out
@@ -57,7 +58,7 @@ class _ReLUSquared(torch.autograd.Function):
         n_elements = x_contig.numel()
         if n_elements > 0:
             _relu_squared_bwd_kernel[(triton.cdiv(n_elements, _BLOCK_SIZE),)](
-                dout_contig, x_contig, dx, n_elements, BLOCK=_BLOCK_SIZE, num_warps=4
+                dout_contig, x_contig, dx, n_elements, BLOCK=_BLOCK_SIZE, num_warps=_NUM_WARPS
             )
         return dx
 
