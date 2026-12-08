@@ -5,41 +5,40 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## Track
 
-- Track: <!-- for example opt-gemma or ft-gpt-oss -->
-- Model: <!-- its Hub ID, for example openai/gpt-oss-20b: the same value as extra.model in submission.yaml -->
-- Category (optimization tracks): <!-- data-processing | tokenization | sft-step-time | async-rl | weight-sync | other -->
-- Reference row (optimization tracks): <!-- the row ID, the same value as extra.reference_row in submission.yaml -->
-- Best-use tracks: <!-- modal, baseten, nebius, openrouter, firecrawl, lovable, white-circle, or none -->
-- Team lead: <!-- @github-handle -->
-- Branch of the public fork that holds the final code: <!-- for example work -->
+- Track: opt-nemotron
+- Model: nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): nemotron-3.5-lightning-sft-ep8
+- Best-use tracks: modal
+- Team lead: @Chinteyley
+- Branch of the public fork that holds the final code: work
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+Replaced Nemotron-H's eager fp32 PyTorch Mamba-2 chunk scan and Python per-document splitting loop with a fused Triton SSD chunk-scan forward and analytical backward kernel featuring native `seq_idx` document isolation. Keeping state contractions and chunk passes inside Triton kernels eliminates large intermediate `[B, C, L, L, H]` materializations and removes Python loop overhead on packed batches while preserving numerical equivalence and gradient fidelity. Load-time kernel warm-up compiles the forward and backward variants before step 1 so training steps incur no mid-run JIT stalls.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+<!-- Measurements pending GPU run (Modal / Brev Hopper or Blackwell). -->
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+# Pending GPU run with scripts/benchmarks/reference/compare.py
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+<!-- GPUs it needs: 8 (on one node). -->
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+nothing
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+<!-- Pending GPU measurement and verification. -->
 
 ## Acknowledgment
 
 <!-- Filled once per participant, after reading the Competition Terms and the README of this branch. -->
 
-- Rules read and accepted by: <!-- @github-handle, YYYY-MM-DD -->
+- Rules read and accepted by: @Chinteyley, 2026-12-08
