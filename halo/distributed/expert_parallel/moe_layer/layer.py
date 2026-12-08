@@ -21,16 +21,23 @@ from halo.distributed.expert_parallel.moe_layer.gather import EPGatherMixin
 from halo.distributed.expert_parallel.moe_layer.grad_sync import EPGradSyncMixin
 from halo.distributed.expert_parallel.moe_layer.routing import EPRoutingMixin
 from halo.distributed.grad_reduce import SumAcrossGroup, SumGradAcrossGroup
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.hardware import current_device
 from halo.models.moe.family_specs import MoEFamilySpec
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Opt-in overlap of the shared-expert FFN with the latency-bound dispatch all-to-all; one stream per device.
-_SHARED_OVERLAP_ENABLED = env_flag("HALO_EP_SHARED_OVERLAP")
+# Side streams for overlapping the shared-expert FFN with DeepEP dispatch/combine; one per device.
 _shared_overlap_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def _resolve_shared_overlap_override() -> bool | None:
+    """Explicit ``HALO_EP_SHARED_OVERLAP`` override, or ``None`` when unset to defer to model config."""
+    raw = env_str("HALO_EP_SHARED_OVERLAP")
+    if raw is None or not raw.strip():
+        return None
+    return env_flag("HALO_EP_SHARED_OVERLAP")
 
 
 class EPMoELayerBase(
@@ -168,6 +175,7 @@ class EPMoELayerBase(
         self._expert_lora_attrs: frozenset[str] = frozenset()
         self.expert_lora_scaling: float = 1.0
         self.expert_lora_dropout: nn.Module = nn.Identity()
+        self._config_shared_overlap: bool = False
         # Cleared by disable_expert_adapters: the adapters are not peft-managed.
         self._expert_adapters_enabled: bool = True
 
@@ -192,6 +200,10 @@ class EPMoELayerBase(
 
     def _adopt_shared_experts(self, original_layer: nn.Module) -> None:
         """Adopt the shared expert under the first ``FAMILY.shared_expert_attrs`` spelling carried (its export key)."""
+        self._config_shared_overlap = bool(
+            getattr(original_layer, "moe_shared_expert_overlap", False)
+            or getattr(getattr(original_layer, "config", None), "moe_shared_expert_overlap", False)
+        )
         if not self.FAMILY.shared_expert_attrs:
             return
         for attr in self.FAMILY.shared_expert_attrs:
@@ -289,7 +301,13 @@ class EPMoELayerBase(
         if shared_fn is None:
             return self._dispatch_compute_combine(flat, experts, weights, input_dtype).view(*orig_shape)
 
-        if _SHARED_OVERLAP_ENABLED and flat.is_cuda:
+        override = _resolve_shared_overlap_override()
+        overlap = (
+            override
+            if override is not None
+            else (self._config_shared_overlap and not torch.are_deterministic_algorithms_enabled())
+        )
+        if overlap and flat.is_cuda:
             idx = flat.device.index if flat.device.index is not None else torch.cuda.current_device()
             if idx not in _shared_overlap_streams:
                 _shared_overlap_streams[idx] = torch.cuda.Stream(device=idx)

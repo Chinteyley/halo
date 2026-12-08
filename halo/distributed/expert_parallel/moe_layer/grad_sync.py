@@ -11,7 +11,8 @@ import torch.distributed as dist
 from accelerate.state import GradientState
 
 from halo.distributed.expert_parallel.config import EPConfig
-from halo.distributed.grad_reduce import reduce_grad
+from halo.distributed.grad_reduce import reduce_grad, reduce_grad_async
+from halo.env import env_flag
 
 
 def should_sync_gradients() -> bool:
@@ -23,10 +24,14 @@ def build_dp_average_grad_hook(ep_config: EPConfig) -> Callable[[torch.Tensor], 
     """Router-param hook: ``all_reduce(SUM)`` over the DP-scope group (under PP this stage's rank block),
     divided by its size ``stage_world_size``."""
     divisor, group, fp32 = ep_config.stage_world_size, ep_config.dp_scope_group, ep_config.fp32_grad_reduce
+    async_hooks = env_flag("HALO_EP_ASYNC_GRAD_HOOKS", default=True)
 
     def router_grad_hook(param):
         if param.grad is not None and should_sync_gradients():
-            reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            if async_hooks and param.grad.is_cuda:
+                reduce_grad_async(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
+            else:
+                reduce_grad(param.grad, op=dist.ReduceOp.SUM, divisor=divisor, group=group, fp32=fp32)
 
     return router_grad_hook
 

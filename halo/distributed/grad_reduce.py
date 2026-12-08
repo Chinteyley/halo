@@ -17,6 +17,22 @@ BUCKET_MAX_BYTES = GRAD_BUCKET_MB * 1024 * 1024
 # Buckets in flight: after backward the only latency to hide is the sweep's own framing (cat, fp32
 # upcast, scatter-back). Peak transient is this many flat buffers, 3x under ``fp32`` (bf16 flat + upcast).
 BUCKET_MAX_INFLIGHT = 2
+# Per-parameter async all-reduces in flight during backward; bounds transient fp32 copies.
+_ASYNC_GRAD_MAX_INFLIGHT = 4
+
+
+class _PendingGrad(NamedTuple):
+    """One in-flight per-parameter all-reduce queued during backward."""
+
+    grad: torch.Tensor
+    contig: torch.Tensor
+    buf: torch.Tensor
+    work: dist.Work
+    divisor: float | None
+
+
+_pending_async_reduces: list[_PendingGrad] = []
+_async_flush_queued = False
 
 
 class _PendingChunk(NamedTuple):
@@ -37,6 +53,23 @@ def _scale_and_write_back(buf: torch.Tensor, target: torch.Tensor, divisor: floa
         target.copy_(buf)
 
 
+def _finish_pending_grad(pending: _PendingGrad) -> None:
+    pending.work.wait()
+    _scale_and_write_back(pending.buf, pending.contig, pending.divisor)
+    if pending.contig is not pending.grad:
+        pending.grad.copy_(pending.contig)
+
+
+def flush_async_grad_reduces() -> None:
+    """Wait on every queued :func:`reduce_grad_async` collective and write the scaled gradients back."""
+    global _async_flush_queued
+    try:
+        while _pending_async_reduces:
+            _finish_pending_grad(_pending_async_reduces.pop(0))
+    finally:
+        _async_flush_queued = False
+
+
 def reduce_grad(
     grad: torch.Tensor,
     *,
@@ -53,6 +86,37 @@ def reduce_grad(
     _scale_and_write_back(buf, t, divisor)
     if t is not grad:
         grad.copy_(t)
+
+
+def reduce_grad_async(
+    grad: torch.Tensor,
+    *,
+    op: dist.ReduceOp = dist.ReduceOp.SUM,
+    divisor: float | None = None,
+    group: dist.ProcessGroup | None = None,
+    fp32: bool = False,
+) -> None:
+    """COLLECTIVE over ``group``: queue an asynchronous all-reduce for ``grad`` during autograd backward and write it
+    back before ``backward()`` returns. Falls back to :func:`reduce_grad` outside an active backward pass."""
+    global _async_flush_queued
+    grad_ptr = grad.data_ptr()
+    if any(p.grad.data_ptr() == grad_ptr for p in _pending_async_reduces):
+        flush_async_grad_reduces()
+
+    if not _async_flush_queued:
+        try:
+            torch.autograd.Variable._execution_engine.queue_callback(flush_async_grad_reduces)
+            _async_flush_queued = True
+        except RuntimeError:
+            reduce_grad(grad, op=op, divisor=divisor, group=group, fp32=fp32)
+            return
+
+    contig = grad if grad.is_contiguous() else grad.contiguous()
+    buf = contig.float() if fp32 and contig.dtype != torch.float32 else contig
+    work = dist.all_reduce(buf, op=op, group=group, async_op=True)
+    _pending_async_reduces.append(_PendingGrad(grad, contig, buf, work, divisor))
+    if len(_pending_async_reduces) >= _ASYNC_GRAD_MAX_INFLIGHT:
+        _finish_pending_grad(_pending_async_reduces.pop(0))
 
 
 class SumAcrossGroup(torch.autograd.Function):

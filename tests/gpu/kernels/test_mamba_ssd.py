@@ -14,6 +14,13 @@ from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from halo.kernels.mamba_ssd import _warmed_signatures, mamba_ssd_chunk_scan, warm_mamba_ssd_kernels
+from halo.kernels.moe_routing import (
+    _warmed_signatures as _warmed_routing_signatures,
+)
+from halo.kernels.moe_routing import (
+    sigmoid_topk_routing,
+    warm_sigmoid_topk_routing_kernels,
+)
 from halo.kernels.relu_squared import relu_squared
 from halo.kernels.rms_norm_gated import (
     _warmed_signatures as _warmed_norm_signatures,
@@ -406,11 +413,58 @@ def check_relu_squared_parity(device: torch.device) -> None:
         _assert_close(our_out, ref_out, {"x": our_dx}, {"x": ref_dx}, tol, tol, f"relu_squared({dtype})")
 
 
+def check_sigmoid_topk_routing_parity(device: torch.device) -> None:
+    for n_tokens, num_experts, top_k, norm_topk, has_bias, scale in (
+        (37, 19, 3, True, False, 1.0),
+        (128, 128, 6, True, True, 2.5),
+        (512, 128, 6, False, True, 1.0),
+        (2048, 128, 6, True, False, 2.5),
+    ):
+        gen = torch.Generator(device=device).manual_seed(_SEED + n_tokens + num_experts)
+        base = torch.randn(n_tokens, num_experts, generator=gen, device=device, dtype=torch.float32)
+        bias = torch.randn(num_experts, generator=gen, device=device, dtype=torch.float32) * 0.2 if has_bias else None
+        grad_w = torch.randn(n_tokens, top_k, generator=gen, device=device, dtype=torch.float32)
+
+        x_ref = base.clone().requires_grad_(True)
+        scores = x_ref.sigmoid()
+        sel = scores + bias if bias is not None else scores
+        ref_idx = torch.topk(sel, k=top_k, dim=-1, sorted=True)[1]
+        ref_w = scores.gather(1, ref_idx)
+        if norm_topk:
+            ref_w = ref_w / (ref_w.sum(dim=-1, keepdim=True) + 1e-20)
+        ref_w = ref_w * scale
+        (ref_dx,) = torch.autograd.grad((ref_w * grad_w).sum(), [x_ref])
+
+        x_our = base.clone().requires_grad_(True)
+        our_idx, our_w = sigmoid_topk_routing(
+            x_our,
+            top_k,
+            bias=bias,
+            norm_topk_prob=norm_topk,
+            norm_eps=1e-20,
+            routed_scaling_factor=scale,
+        )
+        (our_dx,) = torch.autograd.grad((our_w * grad_w).sum(), [x_our])
+
+        assert torch.equal(our_idx, ref_idx), f"routing index mismatch for T={n_tokens}, E={num_experts}, K={top_k}"
+        _assert_close(
+            our_w,
+            ref_w,
+            {"logits": our_dx},
+            {"logits": ref_dx},
+            _FP32_TOL,
+            _FP32_TOL,
+            f"sigmoid_topk(T={n_tokens},E={num_experts},K={top_k},norm={norm_topk},bias={has_bias})",
+        )
+
+
 def check_warmup(device: torch.device) -> None:
     warm_mamba_ssd_kernels(64, 64, 8, 128, 128, device, torch.bfloat16)
     assert (64, 64, 8, 128, 128, device.index, torch.bfloat16) in _warmed_signatures
     warm_rms_norm_gated_kernels(8192, 1024, device, torch.bfloat16)
     assert (1024, 8, True, device.index, torch.bfloat16, torch.bfloat16) in _warmed_norm_signatures
+    warm_sigmoid_topk_routing_kernels(128, 6, True, device)
+    assert (128, 6, True, device.index) in _warmed_routing_signatures
 
 
 def _build_block(device: torch.device) -> nemotron_modeling.NemotronHBlock:
@@ -480,6 +534,7 @@ def run(ctx):
     record_check(checks, "packed_document_isolation", lambda: check_packed_document_isolation(device))
     record_check(checks, "rms_norm_gated_parity", lambda: check_rms_norm_gated_parity(device))
     record_check(checks, "relu_squared_parity", lambda: check_relu_squared_parity(device))
+    record_check(checks, "sigmoid_topk_routing_parity", lambda: check_sigmoid_topk_routing_parity(device))
     record_check(checks, "kernel_warmup", lambda: check_warmup(device))
 
     metrics: dict[str, float] = {}

@@ -8,6 +8,12 @@ import torch
 import torch.nn as nn
 
 from halo.distributed.expert_parallel.moe_layer.layer import EPMoELayerBase
+from halo.env import env_flag
+from halo.kernels.moe_routing import (
+    sigmoid_topk_routing,
+    supports_sigmoid_topk_routing,
+    warm_sigmoid_topk_routing_kernels,
+)
 
 
 class EPSharedExpertsMoELayerBase(EPMoELayerBase):
@@ -110,8 +116,55 @@ class EPGroupLimitedMoELayerBase(EPSharedExpertsMoELayerBase):
         """Scores selection and gate weights both read: sigmoid, the DeepSeek-V3 form (Mistral4 uses softmax)."""
         return router_logits.sigmoid()
 
+    def _finalize_expert_init(self) -> None:
+        super()._finalize_expert_init()
+        if (
+            self.n_group == 1
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+            and env_flag("HALO_EP_FUSED_ROUTING", default=True)
+        ):
+            warm_sigmoid_topk_routing_kernels(
+                self.num_experts, self.top_k, self.norm_topk_prob, self._resident_device()
+            )
+
+    def _uses_fused_sigmoid_routing(self, router_logits: torch.Tensor) -> bool:
+        return (
+            self.n_group == 1
+            and self._forced_topk_indices is None
+            and type(self)._routing_scores is EPGroupLimitedMoELayerBase._routing_scores
+            and env_flag("HALO_EP_FUSED_ROUTING", default=True)
+            and not torch.are_deterministic_algorithms_enabled()
+            and supports_sigmoid_topk_routing(router_logits, self.top_k)
+        )
+
+    def _resolve_selection_bias(self, router_logits: torch.Tensor) -> torch.Tensor | None:
+        """Combined native correction slot and transient balancing bias for fused routing."""
+        target = self._native_balancing_target()
+        if target is None and self._native_balancing_attr and not self._native_slot_absence_is_legal():
+            raise AttributeError(
+                f"{type(self).__name__} declares the balancing slot "
+                f"'{self._native_balancing_attr}' as the bias its own selection applies, but this "
+                f"instance carries no such tensor — the family renamed it upstream. Routing on would "
+                f"silently drop the pretrained correction bias. Fix the declaration, or override "
+                f"_native_slot_absence_is_legal() to answer True for the configuration that omits it."
+            )
+        native = getattr(*target) if target is not None else None
+        transient = self._transient_balancing_bias(router_logits)
+        if native is not None and transient is not None:
+            return native.float() + transient.float()
+        return native if native is not None else transient
+
     def route_tokens_to_experts(self, router_logits: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Select on the biased scores; weights read the unbiased ones."""
+        if self._uses_fused_sigmoid_routing(router_logits):
+            return sigmoid_topk_routing(
+                router_logits,
+                self.top_k,
+                bias=self._resolve_selection_bias(router_logits),
+                norm_topk_prob=self.norm_topk_prob,
+                norm_eps=self._TOPK_WEIGHT_NORM_EPS,
+                routed_scaling_factor=self.routed_scaling_factor,
+            )
         scores = self._routing_scores(router_logits)
         return self._group_limited_topk(self._selection_scores(scores), scores)
 

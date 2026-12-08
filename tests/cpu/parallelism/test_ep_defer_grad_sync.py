@@ -11,8 +11,11 @@ import pytest
 import torch
 import torch.nn as nn
 
+from halo.distributed import grad_reduce
 from halo.distributed.expert_parallel.config import EPConfig
 from halo.distributed.expert_parallel.moe_layer.grad_sync import build_dp_average_grad_hook
+from halo.distributed.expert_parallel.moe_layer.layer import _resolve_shared_overlap_override
+from halo.distributed.grad_reduce import flush_async_grad_reduces, reduce_grad_async
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from tests.common.parallelism import built_ep_config, make_parallelism_config, stubbed_process_groups
@@ -395,6 +398,59 @@ def test_restore_time_zero_lr_step_does_not_run_the_sweep():
     fake._materializing_optimizer_state = False
     fake.optimizer.step()  # The first real step (clip disabled -> backstop path).
     assert calls == [1], "the first real step's sweep must still run exactly once"
+
+
+def test_reduce_grad_async_pipelines_and_flushes_on_backward():
+    """``reduce_grad_async`` queues async all-reduces during autograd backward and writes back scaled gradients."""
+    waited: list[int] = []
+    launched: list[int] = []
+
+    class _FakeWork:
+        def __init__(self, idx: int, tensor: torch.Tensor):
+            self._idx = idx
+            self._tensor = tensor
+
+        def wait(self):
+            waited.append(self._idx)
+            self._tensor.mul_(4.0)
+
+    def _fake_all_reduce(tensor, op=None, group=None, async_op=False):
+        idx = len(launched)
+        launched.append(idx)
+        assert async_op is True
+        return _FakeWork(idx, tensor)
+
+    params = [nn.Parameter(torch.ones(2, 2)) for _ in range(5)]
+
+    def _hook(p):
+        reduce_grad_async(p.grad, divisor=2.0, fp32=True)
+
+    handles = [p.register_post_accumulate_grad_hook(_hook) for p in params]
+    try:
+        with patch.object(grad_reduce.dist, "all_reduce", side_effect=_fake_all_reduce):
+            loss = sum(p.sum() for p in params)
+            loss.backward()
+    finally:
+        for h in handles:
+            h.remove()
+        flush_async_grad_reduces()
+
+    assert len(launched) == 5
+    assert sorted(waited) == [0, 1, 2, 3, 4]
+    for p in params:
+        assert torch.allclose(p.grad, torch.full_like(p.grad, 2.0))
+
+
+def test_shared_overlap_override_resolution(monkeypatch):
+    """Unset ``HALO_EP_SHARED_OVERLAP`` defers to model config; explicit ``0``/``1`` overrides it."""
+    monkeypatch.delenv("HALO_EP_SHARED_OVERLAP", raising=False)
+    assert _resolve_shared_overlap_override() is None
+    monkeypatch.setenv("HALO_EP_SHARED_OVERLAP", "")
+    assert _resolve_shared_overlap_override() is None
+    monkeypatch.setenv("HALO_EP_SHARED_OVERLAP", "0")
+    assert _resolve_shared_overlap_override() is False
+    monkeypatch.setenv("HALO_EP_SHARED_OVERLAP", "1")
+    assert _resolve_shared_overlap_override() is True
 
 
 if __name__ == "__main__":

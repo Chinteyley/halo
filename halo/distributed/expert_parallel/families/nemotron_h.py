@@ -63,6 +63,18 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
     def _warm_expert_activation(self, gate_up: torch.Tensor) -> torch.Tensor:
         return self._expert_activation(gate_up)
 
+    def _shared_expert_output(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        shared = self.shared_experts
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and type(getattr(shared, "act_fn", None)).__name__ == "ReLUSquaredActivation"
+            and hasattr(shared, "up_proj")
+            and hasattr(shared, "down_proj")
+        ):
+            return shared.down_proj(relu_squared(shared.up_proj(hidden_states)))
+        return super()._shared_expert_output(hidden_states)
+
     def _router_logits(self, flat: torch.Tensor) -> torch.Tensor:
         """In fp32 from the router's bf16 weight, as ``NemotronHTopkRouter`` computes them."""
         with torch.amp.autocast("cuda", enabled=False):
