@@ -14,6 +14,15 @@ from transformers import NemotronHConfig
 from transformers.models.nemotron_h import modeling_nemotron_h as nemotron_modeling
 
 from halo.kernels.mamba_ssd import _warmed_signatures, mamba_ssd_chunk_scan, warm_mamba_ssd_kernels
+from halo.kernels.relu_squared import relu_squared
+from halo.kernels.rms_norm_gated import (
+    _warmed_signatures as _warmed_norm_signatures,
+)
+from halo.kernels.rms_norm_gated import (
+    rms_norm_gated,
+    warm_rms_norm_gated_kernels,
+)
+from halo.models.families import nemotron_h
 from halo.models.families.nemotron_h import _grouped_chunk_scan, apply_nemotron_h_patches
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import NEMOTRON_H_RELEASE_TEXT_CONFIG
@@ -80,8 +89,12 @@ def _assert_close(
     err_out = max_abs_rel_err(ours, ref)
     assert err_out <= out_tol, f"{label} output rel err {err_out:.3e} > {out_tol:.3e}"
     for key, ref_g in ref_grads.items():
-        err_g = fro_rel_err(our_grads[key], ref_g)
-        assert err_g <= grad_tol, f"{label} grad[{key}] fro rel err {err_g:.3e} > {grad_tol:.3e}"
+        if ref_g.double().norm().item() == 0.0:
+            actual_max = our_grads[key].abs().max().item()
+            assert actual_max <= grad_tol, f"{label} grad[{key}] expected 0, got max {actual_max:.3e}"
+        else:
+            err_g = fro_rel_err(our_grads[key], ref_g)
+            assert err_g <= grad_tol, f"{label} grad[{key}] fro rel err {err_g:.3e} > {grad_tol:.3e}"
 
 
 def _run_parity(
@@ -319,9 +332,85 @@ def check_packed_document_isolation(device: torch.device) -> None:
     )
 
 
+def check_rms_norm_gated_parity(device: torch.device) -> None:
+    for dtype, tol in ((torch.float32, _FP32_TOL), (torch.bfloat16, _BF16_TOL)):
+        for batch, seqlen, hidden, group_size, noncontig in (
+            (1, 37, 64, 16, False),
+            (2, 128, 8192, 1024, True),
+            (1, 256, 4096, 2048, False),
+        ):
+            gen = torch.Generator(device=device).manual_seed(_SEED + seqlen + group_size)
+            x_base = torch.randn(batch, seqlen, hidden, generator=gen, device=device, dtype=dtype)
+            w_base = torch.randn(hidden, generator=gen, device=device, dtype=dtype)
+            dy = torch.randn(batch, seqlen, hidden, generator=gen, device=device, dtype=dtype)
+
+            for has_gate in (True, False):
+                if has_gate:
+                    if noncontig:
+                        proj = torch.randn(batch, seqlen, hidden + 256, generator=gen, device=device, dtype=dtype)
+                        g_ref = proj[..., :hidden].detach().clone().requires_grad_(True)
+                        proj_our = proj.detach().clone().requires_grad_(True)
+                        g_our = proj_our[..., :hidden]
+                    else:
+                        g_base = torch.randn(batch, seqlen, hidden, generator=gen, device=device, dtype=dtype)
+                        g_ref = g_base.clone().requires_grad_(True)
+                        g_our = g_base.clone().requires_grad_(True)
+                        proj_our = None
+                else:
+                    g_ref = g_our = proj_our = None
+
+                x_ref = x_base.clone().requires_grad_(True)
+                w_ref = w_base.clone().requires_grad_(True)
+                mod = nemotron_modeling.NemotronHRMSNormGated(hidden, group_size).to(device=device, dtype=dtype)
+                with torch.no_grad():
+                    mod.weight.copy_(w_ref)
+                ref_out = nemotron_h.UPSTREAM_RMS_NORM_GATED_FORWARD(mod, x_ref, gate=g_ref)
+                ref_vars = [x_ref, mod.weight] + ([g_ref] if has_gate else [])
+                ref_g_list = torch.autograd.grad((ref_out * dy).sum(), ref_vars)
+                ref_g = {"x": ref_g_list[0], "w": ref_g_list[1]}
+                if has_gate:
+                    ref_g["g"] = ref_g_list[2]
+
+                x_our = x_base.clone().requires_grad_(True)
+                w_our = w_base.clone().requires_grad_(True)
+                our_out = rms_norm_gated(x_our, w_our, group_size, eps=mod.variance_epsilon, gate=g_our)
+                our_vars = [x_our, w_our] + ([proj_our if proj_our is not None else g_our] if has_gate else [])
+                our_g_list = torch.autograd.grad((our_out * dy).sum(), our_vars)
+                our_g = {"x": our_g_list[0], "w": our_g_list[1]}
+                if has_gate:
+                    our_g["g"] = our_g_list[2][..., :hidden] if proj_our is not None else our_g_list[2]
+
+                _assert_close(
+                    our_out,
+                    ref_out,
+                    our_g,
+                    ref_g,
+                    tol,
+                    tol,
+                    f"rms_norm_gated(B={batch},S={seqlen},H={hidden},G={group_size},gate={has_gate},{dtype})",
+                )
+
+
+def check_relu_squared_parity(device: torch.device) -> None:
+    for dtype, tol in ((torch.float32, _FP32_TOL), (torch.bfloat16, _BF16_TOL)):
+        gen = torch.Generator(device=device).manual_seed(_SEED + 33)
+        base = torch.randn(4099, 1856, generator=gen, device=device, dtype=dtype)
+        dy = torch.randn_like(base)
+        x_ref = base.clone().requires_grad_(True)
+        with torch.amp.autocast("cuda", enabled=False):
+            ref_out = torch.nn.functional.relu(x_ref).square()
+        (ref_dx,) = torch.autograd.grad((ref_out * dy).sum(), [x_ref])
+        x_our = base.clone().requires_grad_(True)
+        our_out = relu_squared(x_our)
+        (our_dx,) = torch.autograd.grad((our_out * dy).sum(), [x_our])
+        _assert_close(our_out, ref_out, {"x": our_dx}, {"x": ref_dx}, tol, tol, f"relu_squared({dtype})")
+
+
 def check_warmup(device: torch.device) -> None:
     warm_mamba_ssd_kernels(64, 64, 8, 128, 128, device, torch.bfloat16)
     assert (64, 64, 8, 128, 128, device.index, torch.bfloat16) in _warmed_signatures
+    warm_rms_norm_gated_kernels(8192, 1024, device, torch.bfloat16)
+    assert (1024, 8, True, device.index, torch.bfloat16, torch.bfloat16) in _warmed_norm_signatures
 
 
 def _build_block(device: torch.device) -> nemotron_modeling.NemotronHBlock:
@@ -336,7 +425,9 @@ def _build_block(device: torch.device) -> nemotron_modeling.NemotronHBlock:
 
 def _benchmark_block(device: torch.device, seqlen: int, use_kernel: bool) -> tuple[float, float]:
     prev = os.environ.get("HALO_MAMBA_SSD_KERNEL")
+    prev_norm = os.environ.get("HALO_RMS_NORM_GATED_KERNEL")
     os.environ["HALO_MAMBA_SSD_KERNEL"] = "1" if use_kernel else "0"
+    os.environ["HALO_RMS_NORM_GATED_KERNEL"] = "1" if use_kernel else "0"
     block = _build_block(device)
     hidden = torch.randn(
         1,
@@ -367,6 +458,10 @@ def _benchmark_block(device: torch.device, seqlen: int, use_kernel: bool) -> tup
             os.environ.pop("HALO_MAMBA_SSD_KERNEL", None)
         else:
             os.environ["HALO_MAMBA_SSD_KERNEL"] = prev
+        if prev_norm is None:
+            os.environ.pop("HALO_RMS_NORM_GATED_KERNEL", None)
+        else:
+            os.environ["HALO_RMS_NORM_GATED_KERNEL"] = prev_norm
         del block, hidden
         gc.collect()
         torch.cuda.empty_cache()
@@ -383,6 +478,8 @@ def run(ctx):
     record_check(checks, "release_shapes_fp32_bf16", lambda: check_release_shapes(device))
     record_check(checks, "initial_and_final_states", lambda: check_initial_and_final_states(device))
     record_check(checks, "packed_document_isolation", lambda: check_packed_document_isolation(device))
+    record_check(checks, "rms_norm_gated_parity", lambda: check_rms_norm_gated_parity(device))
+    record_check(checks, "relu_squared_parity", lambda: check_relu_squared_parity(device))
     record_check(checks, "kernel_warmup", lambda: check_warmup(device))
 
     metrics: dict[str, float] = {}

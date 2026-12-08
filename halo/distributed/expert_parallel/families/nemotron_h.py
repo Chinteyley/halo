@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.distributed.expert_parallel.moe_layer.shared_experts_layer import EPGroupLimitedMoELayerBase
+from halo.kernels.relu_squared import relu_squared
 from halo.models.moe.family_specs import NEMOTRON_H
 
 
@@ -44,6 +45,12 @@ class EPNemotronHMoELayer(EPGroupLimitedMoELayerBase):
 
     def _expert_activation(self, tokens: torch.Tensor) -> torch.Tensor:
         """Autocast off: its relu2 squares, which autocast returns in fp32, and ``grouped_mm`` casts nothing back."""
+        if (
+            tokens.is_cuda
+            and tokens.dtype in (torch.bfloat16, torch.float16, torch.float32)
+            and type(self.act_fn).__name__ == "ReLUSquaredActivation"
+        ):
+            return relu_squared(tokens)
         with torch.amp.autocast("cuda", enabled=False):
             return self.act_fn(tokens)
 
