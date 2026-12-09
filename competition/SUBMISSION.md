@@ -55,7 +55,11 @@ Needs 8 GPUs on one node. Runtime from an empty cache is about 3 minutes.
 
 ## What it builds on
 
-nothing
+Dao and Gu, 2024, Mamba-2 State Space Duality chunked scan formulation. All Triton kernels were written from scratch inside Halo with zero external kernel dependencies.
+
+## Writeup
+
+https://huggingface.co/spaces/kimteyley/halo-opt-nemotron-writeup
 
 ## Limits
 
