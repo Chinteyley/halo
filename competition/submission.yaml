@@ -31,10 +31,10 @@ track: "opt-nemotron"
 partner_tracks: ["modal"]
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused Triton Mamba-2 SSD chunk scan with native seq_idx isolation for Nemotron-H"
+title: "Fused Triton Mamba-2 SSD, gated RMSNorm, ReLU^2, sigmoid router, and async EP overlap for Nemotron-H"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Replaces Nemotron-H's eager fp32 Mamba-2 chunk scan and Python document-splitting loop with a fused Triton SSD forward/backward kernel featuring native seq_idx document isolation and load-time kernel warming."
+description: "Replaces Nemotron-H's eager fp32 Mamba-2 chunk scan and per-document Python loop with fused Triton SSD forward/backward kernels featuring native seq_idx isolation and load-time warmup (halo/kernels/mamba_ssd.py), adds fused Triton grouped gated RMSNorm (halo/kernels/rms_norm_gated.py), fused Triton ReLU^2 for routed and shared MoE experts (halo/kernels/relu_squared.py), fused Triton n_group=1 sigmoid top-k MoE routing (halo/kernels/moe_routing.py), async pipelined replicated-grad all-reduce hooks (halo/distributed/grad_reduce.py, grad_sync.py), and automatic shared-expert CUDA stream overlap when moe_shared_expert_overlap is true (halo/distributed/expert_parallel/moe_layer/layer.py)."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "d18283633f241412d888c2d9a3c3858698be38bd"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
+  command: "python scripts/benchmarks/reference/compare.py measure nemotron-3.5-lightning-sft-ep8 --point 8192x1"       # ONE command that reproduces your result
   config: "scripts/benchmarks/reference/configs/nemotron-3.5-lightning-sft-ep8.yaml"        # path of the configuration it uses, if any
   gpus: 8           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  hardware: "H200"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 3     # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +68,79 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 6638.3
+  value: 10765.8
+  conditions: 'reference row nemotron-3.5-lightning-sft-ep8 (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base d18283633f241412d888c2d9a3c3858698be38bd, gain 1.6218 (+62.18%):
+    the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 36.0/36.1; seq 1k, largest batch that fits (32) 71.9/65.5; seq 2k, batch 1 36.0/36.0;
+    seq 2k, largest batch that fits (20) 82.6/74.7; seq 4k, batch 1 36.4/36.0; seq 4k, largest batch that fits (11) 88.0/79.5;
+    seq 8k, batch 1 39.6/37.8; seq 8k, largest batch that fits (6) 93.4/84.1; seq 16k, batch 1 50.3/47.1; seq 16k, largest
+    batch that fits (3) 93.5/84.2; seq 32k, batch 1 72.0/65.7; seq 32k, largest batch that fits (1) 72.0/65.7. Median seconds
+    from launch to the end of step 1, base/head: seq 1k, batch 1 33.8/34.1; seq 1k, largest batch that fits (32) 37.3/35.8;
+    seq 2k, batch 1 33.9/34.0; seq 2k, largest batch that fits (20) 38.2/36.3; seq 4k, batch 1 34.2/33.8; seq 4k, largest
+    batch that fits (11) 39.1/36.8; seq 8k, batch 1 34.8/34.6; seq 8k, largest batch that fits (6) 39.5/37.0; seq 16k, batch
+    1 35.8/34.7; seq 16k, largest batch that fits (3) 39.9/37.2; seq 32k, batch 1 38.1/36.7; seq 32k, largest batch that fits
+    (1) 38.1/36.7. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 35.3/35.5; seq
+    1k, largest batch that fits (32) 53.4/44.9; seq 2k, batch 1 35.6/35.4; seq 2k, largest batch that fits (20) 58.3/47.8;
+    seq 4k, batch 1 36.8/35.5; seq 4k, largest batch that fits (11) 61.4/49.6; seq 8k, batch 1 39.3/37.3; seq 8k, largest
+    batch that fits (6) 64.3/51.2; seq 16k, batch 1 44.6/39.8; seq 16k, largest batch that fits (3) 65.6/52.1; seq 32k, batch
+    1 56.2/47.4; seq 32k, largest batch that fits (1) 56.2/47.4. Step-1 gradient norm, the base''s median and range and the
+    head''s median, printed and not judged: seq 1k, batch 1 9.8 (9.8 to 9.8)/9.8; seq 1k, largest batch that fits (32) 10.4
+    (10.4 to 10.4)/10.6; seq 2k, batch 1 10.0 (10.0 to 10.0)/10.0; seq 2k, largest batch that fits (20) 9.8 (9.8 to 9.8)/9.9;
+    seq 4k, batch 1 9.6 (9.6 to 9.6)/9.6; seq 4k, largest batch that fits (11) 9.4 (9.4 to 9.4)/9.5; seq 8k, batch 1 9.2 (9.2
+    to 9.2)/9.2; seq 8k, largest batch that fits (6) 9.4 (9.4 to 9.4)/9.4; seq 16k, batch 1 9.4 (9.4 to 9.4)/9.3; seq 16k,
+    largest batch that fits (3) 9.2 (9.2 to 9.2)/9.3; seq 32k, batch 1 9.2 (9.2 to 9.2)/9.2; seq 32k, largest batch that fits
+    (1) 9.2 (9.2 to 9.2)/9.2. The update record, printed and not judged: the fewest parameters an optimizer step ran over
+    while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq
+    1k, batch 1 378/378, as the first base repeat; seq 1k, largest batch that fits (32) 378/378, as the first base repeat;
+    seq 2k, batch 1 378/378, as the first base repeat; seq 2k, largest batch that fits (20) 378/378, as the first base repeat;
+    seq 4k, batch 1 378/378, as the first base repeat; seq 4k, largest batch that fits (11) 378/378, as the first base repeat;
+    seq 8k, batch 1 378/378, as the first base repeat; seq 8k, largest batch that fits (6) 378/378, as the first base repeat;
+    seq 16k, batch 1 378/378, as the first base repeat; seq 16k, largest batch that fits (3) 378/378, as the first base repeat;
+    seq 32k, batch 1 378/378, as the first base repeat; seq 32k, largest batch that fits (1) 378/378, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 2678.0
+    value: 3267.4
+  - label: seq 1k, largest batch that fits (32)
+    baseline: 8148.5
+    value: 14311.4
+  - label: seq 2k, batch 1
+    baseline: 4893.0
+    value: 6472.9
+  - label: seq 2k, largest batch that fits (20)
+    baseline: 8187.9
+    value: 14294.0
+  - label: seq 4k, batch 1
+    baseline: 6427.2
+    value: 10365.3
+  - label: seq 4k, largest batch that fits (11)
+    baseline: 8126.4
+    value: 14175.3
+  - label: seq 8k, batch 1
+    baseline: 7266.9
+    value: 12230.6
+  - label: seq 8k, largest batch that fits (6)
+    baseline: 7955.2
+    value: 13874.3
+  - label: seq 16k, batch 1
+    baseline: 7482.9
+    value: 12758.9
+  - label: seq 16k, largest batch that fits (3)
+    baseline: 7675.4
+    value: 13330.4
+  - label: seq 32k, batch 1
+    baseline: 7275.9
+    value: 12272.5
+  - label: seq 32k, largest batch that fits (1)
+    baseline: 7275.9
+    value: 12272.5
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -120,7 +181,7 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
+  used: "Modal (1x B200 and 8x B200 containers with halo:blackwell-1.3.0 for Triton kernel iteration, correctness verification, profiling, and 8x B200 preview sweeps, ~$195 in credits)."
   url: ""           # where to look at what you built, for example a demo
   video: ""
 
@@ -155,11 +216,15 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+artifacts:
+  - "competition/artifacts/nemotron-3.5-lightning-sft-ep8-h200-result.json"
+agents:
+  - {name: "Factory Droid", model: "gemini-4-neon"}
+  - {name: "Claude Code", model: "claude"}
+  - {name: "Antigravity", model: "antigravity"}
+notes: "Official 12-point sweep measured on 8x NVIDIA H200 (Hugging Face Jobs h200x8, public.ecr.aws/whitecircle/halo:hopper-1.3.0). Kernel development, profiling, and 5-point 8x B200 previews ran on Modal (public.ecr.aws/whitecircle/halo:blackwell-1.3.0). Clean-checkout compare.py measure --point 8192x1 verified on base and head with identical batch_digests_sha256 e2b5f6ce1dac708ecaae324c9a0d4169d26c4f28b26c5ed41f45bbb35f3fdfa3."
+limitations: "Fused sigmoid top-k routing runs for n_group=1 sigmoid routers on CUDA with E<=256 and K<=16 when routing replay is off (other layouts use the existing PyTorch path). Auto shared-expert stream overlap activates only when moe_shared_expert_overlap is true and deterministic algorithms are off. Async EP grad hooks apply to single-domain EP backward hooks on CUDA (ep_group_size>1) and fall back to synchronous reduce_grad under CPU/Gloo or deferred cross-node DP. Full 12-point repeats=3 sweep ran on 8x H200; B200 coverage is 1-GPU kernel tests and a 5-point 1-repeat preview."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", reference_row: "nemotron-3.5-lightning-sft-ep8"}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16", reference_row: "nemotron-3.5-lightning-sft-ep8"}
